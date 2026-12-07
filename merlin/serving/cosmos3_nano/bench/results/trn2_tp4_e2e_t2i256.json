@@ -1,0 +1,53 @@
+{
+ "request": {
+  "prompt": "A robot arm picks up a red cube from a wooden table, studio lighting.",
+  "height": 256,
+  "width": 256,
+  "num_frames": 1,
+  "num_inference_steps": 35,
+  "output_type": "latent",
+  "enable_safety_check": false
+ },
+ "runs": [
+  {
+   "rep": 0,
+   "denoise_s": 7.67974304780364,
+   "calls": 70,
+   "first_call_ms": 4978.554488858208,
+   "call_ms_p50": 33.449618495069444,
+   "transformer_s": 7.384022613056004,
+   "host_s": 0.2957204347476363,
+   "rel_vs_diffusers_latent": 0.4340031147003174,
+   "rel_vs_ref_latent": 0.44065165519714355,
+   "rel_vs_fp32_latent": 0.26043325662612915
+  },
+  {
+   "rep": 1,
+   "denoise_s": 2.742956333095208,
+   "calls": 70,
+   "first_call_ms": 34.58170499652624,
+   "call_ms_p50": 34.3656080076471,
+   "transformer_s": 2.4820039130281657,
+   "host_s": 0.2609524200670421,
+   "rel_vs_diffusers_latent": 0.4340031147003174,
+   "rel_vs_ref_latent": 0.44065165519714355,
+   "rel_vs_fp32_latent": 0.26043325662612915
+  },
+  {
+   "rep": 2,
+   "denoise_s": 2.720021367073059,
+   "calls": 70,
+   "first_call_ms": 33.591373125091195,
+   "call_ms_p50": 34.62537541054189,
+   "transformer_s": 2.4587812540121377,
+   "host_s": 0.26124011306092143,
+   "rel_vs_diffusers_latent": 0.4340031147003174,
+   "rel_vs_ref_latent": 0.44065165519714355,
+   "rel_vs_fp32_latent": 0.26043325662612915
+  }
+ ],
+ "omni_stats": {
+  "und_runs": 2,
+  "und_hits": 208
+ }
+}
