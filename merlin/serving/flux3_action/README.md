@@ -78,8 +78,12 @@ part 23.5 vs 70 ms. The joint-block overhead over an ideal 4x split is the bf16 
 larger all-reduce buffers (slower, or rejected by the runtime above ~24 KiB per partition) and splitting the
 LayerNorm between a core's two programs through HBM (+59 ms).
 
-Against vLLM Omni Neuron's 0.394 s (8 logical cores on 2 chips, TP4 x CFG2) this is 1.9x slower on half the
-cores. Even a perfect 4x split of the single-core kernel would be ~440 ms of DiT + 105 ms VAE, so matching it on
+**Same chip, measured:** vLLM Omni Neuron 0.32.0.0.3.0 (DLC `pytorch-inference-vllm-omni-neuronx`, SDK 2.34) with
+its own one-chip config `flux3_action_base_tp4.yaml` (only the weight paths made local), driven by the same
+`bench.py seq` run (27-caption warm-up, 30 timed requests): **1367.0 ms** client p50 (p90 1368.0), vs **754.8 ms**
+here, 1.81x faster. Its actions vs BFL's FP32 DiT on the 3 parity observations: rel. 0.0035-0.0109 (this stack
+0.0032-0.0068), so both do the same work. vLLM Omni publishes no one-chip number; its 0.394 s is 8 logical cores on 2
+chips (TP4 x CFG2), against which this stack is 1.9x slower on half the cores. Even a perfect 4x split of the single-core kernel would be ~440 ms of DiT + 105 ms VAE, so matching it on
 one chip needs less DiT work (the `gd` / `sd` variants, or lower-precision matmuls), not only better scaling.
 
 ## Results (trn2.3xlarge, real weights, real DROID traces)
