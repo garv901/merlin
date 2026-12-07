@@ -27,6 +27,7 @@ neuron/launch.py     SPMD launcher: 1 process per logical core, gloo world + lit
 neuron/engine.py     TPEngine: sharded weights, compiled graphs per (kind, shape bucket), und K/V slots, AR caches
 neuron/driver.py     rank-0 command broadcast, DeviceBackbone (same contract as RefBackbone), device greedy decode
 neuron/device_parity.py   on-device parity + latency for Reasoner and Generator (exits non-zero on failure)
+neuron/microbench.py achievable GEMM / exp / all-reduce / weight-streaming rates (speed-of-light inputs)
 neuron/generate.py   end-to-end Generator: unmodified diffusers Cosmos3OmniPipeline + the device backbone
 engine/pipeline.py   TransformerShim: puts Cosmos3Omni behind the pipeline's transformer slot (no 31 GB load)
 bench/capture.py     capture real diffusers transformer calls (CPU) as parity fixtures
@@ -88,8 +89,44 @@ and the model card publishes no latencies), so the baselines are measured on thi
 
 The und reuse saves 25 ms per call at 256p (the und tower is ~40% of a 256p call) and ~360 ms per call at 93
 frames; the latter is more than the und tower's own cost at that prompt length (~25 ms) and is not yet explained.
-Against the hardware rather than another implementation: the 93-frame call is ~10% of an assumed dense BF16 peak
-and decode is ~2.3x the HBM floor (see the notes below), so both have headroom left.
+Against the hardware itself, see the next section.
+
+## Speed of light
+
+Per TP rank (one LNC=2 logical core = 2 NeuronCore-v3), from the Trn2 architecture guide: **158 TFLOP/s dense
+BF16** (tensor engine, 79 per core), **~307 G exp/s** (scalar engine, 128 elem/cycle x 1.2 GHz x 2), **~0.75 TB/s
+HBM** (3 TB/s per chip / 4). `neuron/microbench.py` measures what compiler-lowered graphs actually reach on this
+chip: GEMM [9472x4096]@[4096x3072] **121 TFLOP/s** (76%), exp **159 G/s** (52%), weight streaming (decode GEMV)
+**0.43 TB/s** (57%), FP32 all-reduce of [9472, 4096] over the 4 ranks **1.77 ms**, of one token **32 us**.
+
+Work per rank: a pathway is 1.74 G params (3.47 GB BF16) per rank; a gen call over N gen tokens and U und keys
+does 2 x 1.74e9 x N projection FLOPs + 36 x 4096 x N x (U + N) attention FLOPs, 36 x 8 x N x (U + N) exps, and
+reads the weights once. SOL = max(compute, exp, weight read); "achievable" uses the measured primitive rates
+and adds the 72 all-reduces per call serially (they are not overlapped today).
+
+| workload | TFLOP / rank | SOL (spec) | achievable (+ all-reduces) | measured | % of SOL | % of achievable |
+|---|---|---|---|---|---|---|
+| Gen call, T2I 256p (64 gen tokens) | 0.22 | 4.6 ms (weight read) | 8.1 (10.4) ms | 33.6 ms | 14% | 31% |
+| Gen call, T2I 480p (390) | 1.38 | 8.7 ms | 11.4 (16.7) ms | 79.8 ms | 11% | 21% |
+| Gen call, T2V + sound 480p 17 frames (1968) | 7.43 | 47 ms | 62 (88) ms | 339 ms | 14% | 26% |
+| Gen call, T2V 480p 93 frames (9360) | 45.5 | 288 ms | 377 (503) ms | 2677 ms | 11% | 19% |
+| Reasoner decode, per token (3.78 GB und weights + lm_head shard) | ~0 | 5.0 ms | 8.8 (11.1) ms | 11.5 ms | 44% | 96% |
+| Reasoner prefill, 31 tokens | 0.1 | 5.0 ms | 8.8 (11.1) ms | ~35 ms | 14% | 32% |
+
+What this says:
+
+- **Generator: 5-9x from SOL, and the primitives are not what limits it.** At 93 frames the achievable split is
+  projections 269 ms, attention matmuls 108 ms, exp 160 ms, all-reduces 126 ms, ~0.5 s in all against 2.68 s
+  measured. The likely gap is the materialized attention: each 1024-query chunk writes an FP32 score tensor
+  [8, 1024, ~9.5k] (311 MB) to HBM and reads it back through softmax, then the BF16 probabilities: on the order of
+  300 GB of HBM traffic per call (~0.8 s at the measured 0.43 TB/s) that a fused (flash) NKI attention keeps in
+  SBUF. Next after that: BF16 all-reduces (0.93 vs 1.77 ms) overlapped with the following matmul.
+- **Reasoner decode is at the compiler's limit (96% of achievable) but at 44% of the spec.** Its bound is weight
+  streaming at 0.43 TB/s (8.8 ms) plus 72 serial 32 us all-reduces (2.3 ms). Getting closer to 5 ms needs a
+  weight-streaming NKI GEMV / fused layer that reaches the spec bandwidth and fewer all-reduces per layer; FP8
+  weights (`Cosmos3-Nano-FP8`) halve the bytes and so the SOL itself (2.5 ms).
+- **Small Generator calls and prefill are latency/launch-bound** (14% of SOL at 256p): 36 layer launches plus 72
+  all-reduces against a 4.6 ms weight read.
 
 ## Accuracy
 
@@ -157,11 +194,9 @@ host, and the latent fixtures never reach the video screen. A served deployment 
 
 ## Performance notes and next levers
 
-- T2V 480p 93 frames: a call is ~45 TFLOP per rank (~32 TFLOP projections + ~13 TFLOP attention); at 2.68 s
-  that is ~17 TFLOP/s per logical core, roughly 10% of an assumed ~167 TFLOP/s dense BF16 per LNC=2 core. The score tensor is materialized per 1024-query chunk; a fused NKI attention for the gen
-  pathway is the main lever, then fusing the two all-reduces per layer with the next projections.
+- Generator: fused NKI attention for the gen pathway first (see Speed of light), then BF16 all-reduces
+  overlapped with the next projection.
 - Reasoner decode: 15.8 ms/token with one launch per layer; 12 layers per graph gives 11.5 ms (one graph for all
-  36: 11.7 ms), so launch count is no longer the limit. The HBM floor for ~3.8 GB of und weights per rank is
-  ~5 ms (assuming ~0.7 TB/s per logical core); remaining suspects are the per-token host path (embedding, mRoPE, gloo broadcast, 4 small H2D copies)
-  and the compiler-lowered decode attention.
+  36: 11.7 ms), so launch count is no longer the limit; it now sits at 96% of the measured-primitive bound
+  (weight streaming 0.43 TB/s + 72 all-reduces), so the next gains need NKI weight streaming or FP8 weights.
 - Weight load: 4 ranks slicing the safetensors directly: 20-55 s with a warm page cache (330 s cold).
