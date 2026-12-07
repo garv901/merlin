@@ -1,0 +1,50 @@
+[
+ {
+  "episode_file": "ep_000000.npz",
+  "frame": 100,
+  "seed": 1,
+  "prompt": "Pour the contents of the yellow cup into the bowl",
+  "dtype": "torch.bfloat16",
+  "seconds": 196.21874708891846
+ },
+ {
+  "episode_file": "ep_000005.npz",
+  "frame": 250,
+  "seed": 2,
+  "prompt": "Pour the contents in the yellow cup into the pink bowl",
+  "dtype": "torch.bfloat16",
+  "seconds": 156.34129743510857
+ },
+ {
+  "episode_file": "ep_000012.npz",
+  "frame": 50,
+  "seed": 3,
+  "prompt": "Pour the contents from the grey object into the bowl.",
+  "dtype": "torch.bfloat16",
+  "seconds": 144.96066064899787
+ },
+ {
+  "episode_file": "ep_000000.npz",
+  "frame": 100,
+  "seed": 1,
+  "prompt": "Pour the contents of the yellow cup into the bowl",
+  "dtype": "torch.float32",
+  "seconds": 432.49146657716483
+ },
+ {
+  "episode_file": "ep_000005.npz",
+  "frame": 250,
+  "seed": 2,
+  "prompt": "Pour the contents in the yellow cup into the pink bowl",
+  "dtype": "torch.float32",
+  "seconds": 415.0311602950096
+ },
+ {
+  "episode_file": "ep_000012.npz",
+  "frame": 50,
+  "seed": 3,
+  "prompt": "Pour the contents from the grey object into the bowl.",
+  "dtype": "torch.float32",
+  "seconds": 388.2907132708933
+ }
+]
