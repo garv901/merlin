@@ -38,7 +38,7 @@ from merlin.serving.glm5_flash.neuron.ops import kda as K  # noqa: E402
 from merlin.serving.glm5_flash.neuron.tests import test_kda_prefill_nki as TT  # noqa: E402
 from merlin.serving.glm5_flash.neuron.tests.kda_compiled_torch import compiled_torch_prefill  # noqa: E402
 
-IMPLS = ("nki", "nki3")  # the default (kda_prefill_tkg2) and the conv-in-kernel variant
+IMPLS = ("nki", "nki3", "nki2_p2")  # the default (kda_prefill_tkg2), the conv-in-kernel variant, head-pair rounds
 _rel = TT._rel
 
 
@@ -65,8 +65,11 @@ def test_real_shard_against_references(impl, layer, rank, T, nv):
     ok = (e["out_vs_ct"] <= 1e-3 and e["ssm_vs_ct"] <= 1e-5 and torch.equal(c, ct) and torch.equal(c, c0)
           and e["out_vs_fp32"] <= TT.TOL and e["ssm_vs_fp32"] <= TT.TOL and e["conv_vs_fp32"] <= TT.TOL_CONV
           and bool(o.isfinite().all() and s.isfinite().all()))
-    if impl == "nki":  # the same core arithmetic as the retained kernel: the state bitwise
+    if impl in ("nki", "nki2_p2"):  # the same core arithmetic as the retained kernel: the state bitwise
         ok = ok and e["ssm_bitwise_r10"] and e["out_vs_r10"] <= 1e-4
+    if impl == "nki2_p2":  # head-pair Schur rounds: every output bitwise the default kernel's
+        on, cn, sn = _run(x, w, conv, ssm, nv, "nki")
+        ok = ok and torch.equal(o, on) and torch.equal(c, cn) and torch.equal(s, sn)
     TT._record(dict(kind="tkg2_real_shard", **e, ok=ok))
     assert ok, e
 
@@ -107,6 +110,32 @@ def test_saturated_gate(impl):
     assert _rel(o, ot) <= 1e-3 and _rel(s, st) <= 1e-5 and torch.equal(c, ct), (_rel(o, ot), _rel(s, st))
 
 
+@pytest.mark.parametrize("Hl,T,nv,sat", [(8, 256, 200, False), (8, 512, 512, True), (4, 192, 150, True),
+                                         (16, 256, 130, False)])
+def test_pair2_bitwise_against_tkg2(Hl, T, nv, sat):
+    """Issue #18: kda_prefill_tkg2_p2 (Schur rounds on head pairs) gives every output of kda_prefill_tkg2 bitwise:
+    Hl 4 / 8 / 16 (one head pair, two pairs, two groups of two pairs per program), padding, saturated gates."""
+    w = TT.synthetic_shard(Hl=Hl, seed=Hl + T, saturate=sat)
+    x = (torch.randn(T, 4096, generator=torch.Generator().manual_seed(T + nv)) * 0.5).to(torch.bfloat16)
+    conv, ssm = TT.state(Hl, Hl + nv)
+    a = _run(x, w, conv, ssm, nv, "nki2_p2")
+    b = _run(x, w, conv, ssm, nv, "nki")
+    assert all(torch.equal(p, q) for p, q in zip(a, b)), [float((p.float() - q.float()).abs().max()) for p, q in zip(a, b)]
+
+
+def test_pair2_route_gate():
+    """GLM_KDA_PREFILL_PAIR2=1 selects the head-pair kernel for the default impls; unset keeps kda_prefill_tkg2."""
+    code = "from merlin.serving.glm5_flash.neuron.ops import kda as K; print(K.PREFILL_KERNEL)"
+    out = {}
+    for flag in ("0", "1"):
+        env = dict(os.environ, GLM_KDA_PREFILL_PAIR2=flag)
+        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=600,
+                           cwd=str(TT.ROOT))
+        assert p.returncode == 0, p.stderr[-2000:]
+        out[flag] = p.stdout.strip().splitlines()[-1]
+    assert out == {"0": "kda_prefill_tkg2", "1": "kda_prefill_tkg2_p2"}, out
+
+
 # --------------------------------------------------------------------------------------------- (c) NEFF + BIRSim
 
 _COMPILE = r"""
@@ -121,8 +150,12 @@ from merlin.serving.glm5_flash.neuron.tests import test_kda_prefill_nki as TT
 from merlin.serving.glm5_flash.neuron.tests.kda_compiled_torch import compiled_torch_prefill
 impl, T, nv, layer, rank = sys.argv[2], *(int(a) for a in sys.argv[3:7])
 kern = getattr(KN, K.PREFILL_KERNEL if impl == "nki" else K.PREFILL_KERNEL_NAMES[impl])
-w = K.shard_kda(TT.checkpoint(), layer, rank, 8)
-x = TT.block_inputs(TT.checkpoint(), layer, T, seed=T + nv)
+if layer < 0:  # synthetic shard (no checkpoint)
+    w = TT.synthetic_shard(saturate=False)
+    x = (torch.randn(T, 4096, generator=torch.Generator().manual_seed(T + nv)) * 0.5).to(torch.bfloat16)
+else:
+    w = K.shard_kda(TT.checkpoint(), layer, rank, 8)
+    x = TT.block_inputs(TT.checkpoint(), layer, T, seed=T + nv)
 conv, ssm = TT.state(8, layer + rank)
 nvt = torch.tensor([nv], dtype=torch.int64)
 yin, y, _ = K._in_conv(x, w, conv, nvt, K.NKI_BARRIERS)
@@ -152,11 +185,12 @@ print("RESULT", json.dumps(dict(impl=impl, T=T, n_valid=nv, z_vs_sim=TT._rel(z[:
 """
 
 
-@pytest.mark.parametrize("impl", IMPLS)
-@pytest.mark.parametrize("T,nv,layer,rank", [(128, 100, 0, 0), (512, 300, 4, 7)])
+@pytest.mark.parametrize("impl,T,nv,layer,rank", [(i, *c) for i in IMPLS for c in [(128, 100, 0, 0), (512, 300, 4, 7)]]
+                         + [("nki2_p2", 256, 200, -1, 0)])  # layer -1: synthetic shard (runs without the checkpoint)
 def test_neff_compile_and_birsim(impl, T, nv, layer, rank, tmp_path):
     pytest.importorskip("neuronxcc")
-    TT.checkpoint()
+    if layer >= 0:
+        TT.checkpoint()
     env = dict(os.environ, NKI_DISABLE_COMPILE_CACHE="1", TMPDIR=str(tmp_path))
     env.pop("NKI_SIMULATOR", None)
     p = subprocess.run([sys.executable, "-c", _COMPILE, str(TT.ROOT), impl, str(T), str(nv), str(layer), str(rank)],

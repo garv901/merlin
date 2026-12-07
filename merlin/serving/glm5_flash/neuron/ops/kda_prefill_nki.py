@@ -433,6 +433,12 @@ def kda_prefill_tkg3(yin, convst, wcm, f_b, g_b, aux, ssm):
     return _tkg2(None, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, convst=convst, wcm=wcm)
 
 
+def kda_prefill_tkg2_p2(y, yin, f_b, g_b, aux, ssm):
+    """kda_prefill_tkg2 with the Schur rounds run on head pairs (issue #18 item 4): 3 TensorE instructions per pair and
+    round instead of 3 per head; the same outputs bitwise."""
+    return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, pair2=True)
+
+
 def kda_prefill_tkg2_hi_pair(y, yin, f_b, g_b, aux, ssm):  # bench variant (job j14's layout): o on partitions
     # 64-127 (M = 128 chain / output-gate matmuls) and the head-paired inverse rounds (job j15: 7% slower)
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, hi_o=True, pair_inv=True)
@@ -442,7 +448,8 @@ def kda_prefill_tkg2_vs(y, yin, f_b, g_b, aux, ssm):  # bench variant: the per-h
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True)
 
 
-def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, pair_inv=False, vec_scale=False):
+def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, pair_inv=False, vec_scale=False,
+          pair2=False):
     """y given: q | k | v from the torch conv (kda_prefill_tkg2); y None: the causal conv + SiLU of yin's q | k | v
     with the incoming conv state `convst` and the channel-major weights `wcm` in-kernel (kda_prefill_tkg3)."""
     conv_in = y is None
@@ -510,6 +517,21 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
 
     incl2 = twice(incl)  # the inclusive mask (used on partitions 64-127)
     offT2 = {bs: twice(offT[bs]) for bs in BS}  # OffT_bs on both halves (the head-pair stacked inverse)
+    if pair2:  # OffT_bs on the two diagonal [64, 64] blocks of [128 (h, j), 2 h', 64 n]: offT2 o [h == h'] (exact 0/1)
+        hm = nl.ndarray((2 * CH, 2, CH), dtype=f32, buffer=nl.sbuf)
+        ones2 = nl.ndarray((2 * CH, 2, CH), dtype=f32, buffer=nl.sbuf)
+        nisa.memset(dst=ones2, value=1.0)
+        hlo = nl.ndarray((2 * CH, 2, CH), dtype=f32, buffer=nl.sbuf)  # p - 64 h' >= 0
+        nisa.affine_select(dst=hlo, pattern=[[-CH, 2], [0, CH]], channel_multiplier=1, on_true_tile=ones2,
+                           on_false_value=0.0, cmp_op=nl.greater_equal, offset=0)
+        nisa.affine_select(dst=hm, pattern=[[CH, 2], [0, CH]], channel_multiplier=-1,
+                           on_true_tile=hlo, on_false_value=0.0, cmp_op=nl.greater_equal, offset=CH - 1)
+        offTbd = {}
+        for bs in BS:
+            m = nl.ndarray((2 * CH, 2, CH), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=m, data1=hm, data2=offT2[bs].expand_dim(1).broadcast(1, 2), op=nl.multiply,
+                               engine=vec)
+            offTbd[bs] = m.reshape((2 * CH, 2 * CH))
     onecol = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # channel sums (tkg3's l2norm)
     nisa.memset(dst=onecol, value=1.0)
     ones8 = nl.ndarray((2 * G, 2 * G * PMAX), dtype=f32, buffer=nl.sbuf)
@@ -788,6 +810,37 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
                         nisa.nc_matmul(dst=px[:, g, :], stationary=inv[hs, g // 2, :], moving=yb[hs, g // 2, :])
                     Bn = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
                     nisa.tensor_tensor(dst=Bn, data1=B, data2=px, op=nl.subtract, engine=vec)
+                    B = Bn
+                    yield
+            elif pair2:
+                # head pairs (2p, 2p + 1), B and L as [64, 2 x 64] column pairs of their [64, G, 64] tiles:
+                #   one transpose of [B_2p | B_2p+1] gives [B_2p^T ; B_2p+1^T] stacked on 128 partitions (h, m);
+                #   one M = 128, N = 128 matmul [L_2p | L_2p+1]^T [B_2p | B_2p+1] holds L_h^T B_h on its diagonal blocks
+                #   (the cross-head blocks L_h^T B_h', finite, are masked to 0 by OffT_bs on the diagonal blocks only);
+                #   one K = 128 matmul of the stacked B^T by the block-diagonal Y gives [B_2p Y_2p | B_2p+1 Y_2p+1].
+                # Every sum is the per-head rounds' (the added terms are exact zeros): bitwise the same B.
+                NP = G // 2
+                Lf = LQ.reshape((2 * CH, G * CH))
+                for bs in BS:
+                    Bf = B.reshape((CH, G * CH))
+                    pinv = nl.ndarray((2 * CH, NP, CH), dtype=f32, buffer=nl.psum)
+                    for pp in range(NP):
+                        nisa.nc_transpose(dst=pinv[:, pp, :], data=Bf[:, 2 * pp * CH:(2 * pp + 2) * CH], engine=tens)
+                    inv = nl.ndarray((2 * CH, NP, CH), dtype=f32, buffer=nl.sbuf)  # [(h, m), p, r] = B_(2p+h)[r, m]
+                    nisa.tensor_copy(dst=inv, src=pinv, engine=act)
+                    py = nl.ndarray((2 * CH, NP, 2 * CH), dtype=f32, buffer=nl.psum)  # [(h, j), p, (h', n)]
+                    for pp in range(NP):
+                        cs = slice(2 * pp * CH, (2 * pp + 2) * CH)
+                        nisa.nc_matmul(dst=py[:, pp, :], stationary=Lf[0:CH, cs], moving=Bf[:, cs])
+                    yb = nl.ndarray((2 * CH, NP, 2 * CH), dtype=f32, buffer=nl.sbuf)  # block-diagonal Y per pair
+                    nisa.tensor_tensor(dst=yb, data1=py, data2=offTbd[bs].expand_dim(1).broadcast(1, NP),
+                                       op=nl.multiply, engine=vec)
+                    px = nl.ndarray((CH, NP, 2 * CH), dtype=f32, buffer=nl.psum)  # [r, p, (h, n)] = (B Y)_(2p+h)
+                    Bn = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
+                    for pp in range(NP):
+                        nisa.nc_matmul(dst=px[:, pp, :], stationary=inv[:, pp, :], moving=yb[:, pp, :])
+                    nisa.tensor_tensor(dst=Bn.reshape((CH, NP, 2 * CH)), data1=B.reshape((CH, NP, 2 * CH)), data2=px,
+                                       op=nl.subtract, engine=vec)
                     B = Bn
                     yield
             else:  # per head (the retained kernel's rounds)

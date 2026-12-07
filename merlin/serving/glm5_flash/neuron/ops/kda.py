@@ -314,7 +314,11 @@ def _make_hbm_copy():
 _HBM_COPY = _make_hbm_copy()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 
 
-PREFILL_KERNEL = "kda_prefill_tkg2"  # plan 5: impl "nki" runs the software-pipelined kernel (kda.md "Plan 5")
+# plan 5: impl "nki" (and the default "nki_fc") runs the software-pipelined kernel (kda.md "Plan 5"); opt-in
+# GLM_KDA_PREFILL_PAIR2=1: the same kernel with the Schur rounds on head pairs (issue #18, bitwise the same outputs;
+# kda.md "Head-pair Schur rounds") until the full-machine gate
+PREFILL_KERNEL = ("kda_prefill_tkg2_p2" if os.environ.get("GLM_KDA_PREFILL_PAIR2", "0") == "1"
+                  else "kda_prefill_tkg2")
 
 
 def _make_prefill_kernel(name: str = PREFILL_KERNEL):
@@ -353,7 +357,8 @@ _FRONT_KS = {impl: _make_front_kernel(spec[0]) for impl, spec in FRONT_KERNELS.i
 # the other prefill kernels by impl name: round 10's kernel (the retained control, with its "conv" barrier) and plan 5's
 # bench variants (same contract as impl "nki")
 PREFILL_KERNEL_NAMES = {"nki_r10": "kda_prefill_tkg", "nki2_hi_pair": "kda_prefill_tkg2_hi_pair",
-                        "nki2_vs": "kda_prefill_tkg2_vs", "nki3": "kda_prefill_tkg3"}
+                        "nki2_vs": "kda_prefill_tkg2_vs", "nki3": "kda_prefill_tkg3",
+                        "nki2_p2": "kda_prefill_tkg2_p2"}
 CONV_IN_KERNEL = ("nki3",)  # impls whose kernel runs the causal conv + SiLU itself (kda_prefill_tkg3's arguments)
 _PREFILL_KS = {impl: _make_prefill_kernel(n) for impl, n in PREFILL_KERNEL_NAMES.items()}
 PREFILL_PROGS = 2  # LNC2 grid: program p owns heads [p * Hl/2, (p + 1) * Hl/2)

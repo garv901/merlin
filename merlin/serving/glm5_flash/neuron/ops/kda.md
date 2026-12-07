@@ -1175,3 +1175,52 @@ final streams and ids bitwise head's (64/64 ranks, both launches). The step timi
 reset (8 rows) ran out of device memory on every rank, for head as well (re-allocating the pools on d14de0f5; the probe
 now zeroes them in place). Plan 10 (glm-gpu-01) serves ip_q (`DECODE_IP_KERNEL = "ip_q"`) together with plans 8
 and 9; the startup self-test kda_decode_in_place runs the served kernel (its log line names it).
+
+## Head-pair Schur rounds in the prefill kernel (issue #18 item 4), opt-in `GLM_KDA_PREFILL_PAIR2=1`
+
+`kda_prefill_nki.kda_prefill_tkg2_p2` (impl `nki2_p2`; with `GLM_KDA_PREFILL_PAIR2=1` it is `PREFILL_KERNEL`, so the
+default impl `nki_fc` and impl `nki` run it) is `kda_prefill_tkg2` with the five Schur rounds run on head pairs
+(2p, 2p + 1), using the column pairs `[X_2p | X_2p+1]` of the `[64, G, 64]` tiles:
+
+- one transpose of `[B_2p | B_2p+1]` ([64, 128]) gives both B^T stacked on 128 partitions (h, m);
+- one M = 128, N = 128 matmul `[L_2p | L_2p+1]^T [B_2p | B_2p+1]` has L_h^T B_h on its two diagonal blocks; the
+  cross-head blocks (finite) are zeroed by the round's mask, OffT_bs on the diagonal blocks only (built once:
+  `offT2 o [h == h']`, exact 0/1);
+- one K = 128 matmul of the stacked B^T by that block-diagonal Y gives `[B_2p Y_2p | B_2p+1 Y_2p+1]`, i.e. the
+  `[64, G, 64]` layout of B's update.
+
+That is 3 TensorE instructions per pair and round instead of 3 per head. VectorE does the same element count (the mask
+on [128, NP, 128], the subtract on [64, NP, 128]) and ScalarE copies half the B^T elements. Every nonzero product and
+its accumulation order is the per-head rounds' (the added terms are exact zeros), so **every output is bitwise
+`kda_prefill_tkg2`'s**: CPU simulator (`test_pair2_bitwise_against_tkg2`: Hl 4 / 8 / 16, padding, saturated gates),
+BIRSim (`test_neff_compile_and_birsim[nki2_p2-...]`, synthetic shard) and device (same sha of out | conv | ssm below).
+
+**Device** (trn2.3xlarge, one LNC2 core, `runtime.device_bench` median of 20, p90 within 0.5%; one tp-8 KDA shard
+with synthetic weights, the whole `kda_prefill` block (front, kernel, o_proj), n_valid = T - 37, unsaturated and
+saturated gates within 0.2% of each other), ms:
+
+| T | `nki_fc` (served) | `nki_fc` + `GLM_KDA_PREFILL_PAIR2=1` | delta | `nki` | `nki2_p2` |
+|---|---|---|---|---|---|
+| 2048 | 2.053 | 1.981 | -3.5% | 2.330 | 2.257 |
+| 4096 | 4.057 | 3.928 | -3.2% | 4.548 | 4.491 |
+| 8192 | 7.989 | 7.718 | -3.4% | | |
+
+Projection: the issue's 8k1k prefill step spends 416.6 ms in KDA regions; -3.3% of the block is ~13 ms per step
+(needs the full-machine measurement, with real weights, before the flag becomes the default).
+
+**Perf-sim** (the kernel alone, T 512, program 0): TensorE busy 190.9 -> 150.1 us (967 -> 732 instructions), span
+190.6 -> 176.5 us; VectorE (189.8 us) is now the bound, then TensorE.
+
+**Dead ends (measured, do not repeat):**
+
+- *Stacked [64, 16] operands for bs in {2, 4, 8}* (the issue's proposal: B carried as its four 16 x 16 diagonal
+  blocks stacked, both products with N = 16). Bitwise, but an fp32 matmul costs ~170-220 ns per instruction almost
+  independent of N (perf-sim: N 16 170 ns, N 64 190 ns), so TensorE dropped only 190.9 -> 187.2 us while the block
+  bookkeeping (the L o blk16 mask, rebuilding the full B for the transposes) added 11 us to VectorE: device +0.3%
+  (T 2048 2.339 vs 2.331 ms). With that bookkeeping on GpSimd (idle, 12 us busy): 1.65 us per [64, 4, 64] op on the
+  rounds' serial chain, span 190.6 -> 238.4 us. "TensorE columns" is the wrong cost model for these fp32 matmuls;
+  count instructions.
+- *B - B Y accumulated in PSUM* on top of the head pairs (`I B` then `(-B^T)^T Y` with accumulate, copied out on
+  ScalarE, removing the VectorE subtract): bitwise in the CPU simulator but **not on device** (different shas: the
+  hardware's PSUM accumulation rounds differently), and no faster (T 2048 2.293 vs 2.257 ms). Also needs explicit
+  `accumulate=False` on the first matmul (NCC_ILMM003).

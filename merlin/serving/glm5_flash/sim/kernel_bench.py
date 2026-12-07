@@ -510,11 +510,106 @@ def _bench_kda_decode(backend: str, skew: str, tiny: bool, iters: int, seed: int
     )
 
 
+def _bench_kda_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: int) -> KernelRow:
+    """One tp-8 KDA prefill block (`kda.kda_prefill`, the served impl "nki_fc": NKI front, NKI core kernel, o_proj) at
+    the served 4096-token chunk with the head-pair Schur kernel of issue #18 (`kda_prefill_tkg2_p2`, opt-in
+    GLM_KDA_PREFILL_PAIR2=1) against the served kernel (`kda_prefill_tkg2`). The two kernels are bitwise equal:
+    sim / device rows carry the number of mismatching output elements as `parity_max_abs` (0 required) and device rows
+    time both (`runtime.device_bench`, device-side ms), the served kernel's time in meta. ref rows check the torch path
+    against the fp32 reference."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import kda as K
+
+    t_n = 256 if tiny else 4096
+    nv = t_n - 37
+    hl = KDA_HEADS // 8
+    c_dim = hl * KDA_DIM
+    g = torch.Generator().manual_seed(seed)
+    r = lambda *s, sc=0.02: (torch.randn(*s, generator=g) * sc).to(torch.bfloat16)  # noqa: E731
+    w = {
+        "w_in": r(3 * c_dim + hl + 256, H).contiguous(),
+        "f_b": r(c_dim, 128, sc=0.05),
+        "g_b": r(c_dim, 128, sc=0.05),
+        "conv": (torch.randn(4, 3 * c_dim, generator=g) * 0.3).float(),
+        "A_log": torch.randn(hl, generator=g) * 0.1,
+        "dt_bias": torch.randn(c_dim, generator=g) * 0.1,
+        "o_norm": (1.0 + 0.1 * torch.randn(128, generator=g)).to(torch.bfloat16),
+        "o_proj": r(H, c_dim),
+    }
+    x = (torch.randn(t_n, H, generator=g) * 0.5).to(torch.bfloat16)
+    conv = (torch.randn(3, 3 * c_dim, generator=g) * 0.5).to(torch.bfloat16)
+    ssm = torch.randn(hl, KDA_DIM, KDA_DIM, generator=g) * 0.05
+    n = torch.tensor(nv, dtype=torch.int32)
+    device_ms = 0.0
+    rel_l2 = 0.0
+    meta: dict[str, Any] = {"tp": 8, "ep": 32, "phase": "prefill", "n_valid": nv, "kernel": "kda_prefill_tkg2_p2"}
+
+    def mism(a, b) -> float:
+        return float(sum(int((p.cpu().float() != q.cpu().float()).sum()) for p, q in zip(a, b)))
+
+    if backend == "ref":
+        got = K.kda_prefill(x, w, conv, ssm, n, impl="torch")
+        ref = K.kda_prefill_reference(x, w, conv, ssm, n)
+        diff = (got[0][:nv].float() - ref[0][:nv].float()).abs()
+        max_abs = float(diff.max())
+        rel_l2 = float(diff.norm() / (ref[0][:nv].float().norm() + 1e-12))
+    elif backend == "birsim":
+        raise ValueError("kda_prefill: BIRSim runs in test_kda_prefill_tkg2.py::test_neff_compile_and_birsim")
+    elif backend == "sim":
+        max_abs = mism(K.kda_prefill(x, w, conv, ssm, n, impl="nki2_p2"), K.kda_prefill(x, w, conv, ssm, n, impl="nki"))
+    elif backend == "device":
+        from merlin.serving.glm5_flash.neuron import runtime as RT
+
+        dev = RT.device(0)
+        args = (x.to(dev), {k: v.to(dev) for k, v in w.items()}, conv.to(dev), ssm.to(dev), n.to(dev))
+        served = K._PREFILL_K
+        outs = {}
+        try:
+            for name in ("kda_prefill_tkg2", "kda_prefill_tkg2_p2"):
+                K._PREFILL_K = K._make_prefill_kernel(name)
+                cf = RT.compile(lambda x, w, c, s, n: K.kda_prefill(x, w, c, s, n, impl="nki_fc"))
+                outs[name] = [t.cpu() for t in cf(*args)]
+                ms = round(RT.device_bench(cf, *args, iters=max(1, iters), warm=3)["total_median_ms"], 4)
+                if name == "kda_prefill_tkg2":
+                    meta["baseline_device_ms"] = ms
+                else:
+                    device_ms = ms
+        finally:
+            K._PREFILL_K = served
+        max_abs = mism(outs["kda_prefill_tkg2_p2"], outs["kda_prefill_tkg2"])
+        meta["speedup_vs_baseline"] = round(meta["baseline_device_ms"] / device_ms, 4)
+    else:
+        raise ValueError(f"Unknown backend {backend!r}")
+
+    return KernelRow(
+        kind="kda_prefill",
+        args={
+            "num_tokens": t_n,
+            "hidden_size": H,
+            "num_heads": hl,
+            "head_dim": KDA_DIM,
+            "conv_kernel_size": CONV_K,
+            "dtype": "bf16",
+            "weight_dtype": "bf16",
+        },
+        device_ms=device_ms,
+        impl="nki2_p2" if backend != "ref" else "torch",
+        backend=backend,
+        provenance=f"kernel_bench:kda_prefill:{backend}",
+        skew=skew,
+        parity_max_abs=round(max_abs, 6),
+        parity_rel_l2=round(rel_l2, 6),
+        meta=meta,
+    )
+
+
 OPS = {
     "mhc_pre": _bench_mhc_pre,
     "mhc_post": _bench_mhc_post,
     "moe_decode": _bench_moe_decode,
     "kda_decode": _bench_kda_decode,
+    "kda_prefill": _bench_kda_prefill,
 }
 
 
