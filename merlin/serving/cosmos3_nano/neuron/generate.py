@@ -37,7 +37,7 @@ def _main(rank, world, args):
     drv = Driver(eng, world)
     try:
         heads = load_heads(Source(args.model), eng.cfg, with_lm_head=False)
-        omni = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=True)
+        omni = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=not args.no_und_cache)
         pipe, shim = build_pipeline(args.model, omni)
         kw = dict(prompt=args.prompt, height=args.height, width=args.width, num_frames=args.frames,
                   num_inference_steps=args.steps, enable_sound=args.sound, enable_safety_check=False)
@@ -94,6 +94,8 @@ def main():
     ap.add_argument("--compare")
     ap.add_argument("--out")
     ap.add_argument("--json")
+    ap.add_argument("--no-und-cache", action="store_true",
+                    help="baseline: recompute the und tower in every transformer call, as diffusers does")
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--port", type=int, default=29601)
     a = ap.parse_args()

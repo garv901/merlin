@@ -64,6 +64,33 @@ other ranks, and applies the final norm + output heads on the returned gen hidde
 runs the stock `Cosmos3OmniPipeline` (tokenizer, templates, UniPC, Wan2.2 VAE, audio decoder) with our model in
 the transformer slot, so request semantics are diffusers' own.
 
+## Baselines
+
+No Neuron implementation of Cosmos3 exists to compare against (the vLLM-Omni Neuron plugin has no Cosmos3 port,
+and the model card publishes no latencies), so the baselines are measured on this host:
+
+- **CPU diffusers**: the stock `Cosmos3OmniTransformer` / pipeline, BF16, on the trn2.3xlarge's 12 host cores (AMX).
+- **trn2, no und reuse**: this engine with `--no-und-cache`, i.e. diffusers' algorithm (und tower recomputed in
+  every transformer call) on the same TP=4 graphs. Isolates the und K/V reuse from the device port itself.
+- **trn2, 1 layer/graph** (Reasoner): decode with one compiled graph per layer (`COSMOS3_DEC_GROUP=1`).
+
+| per transformer call (und cached where applicable) | CPU diffusers | trn2, no und reuse | **trn2 (this)** | vs CPU |
+|---|---|---|---|---|
+| T2I 256p (123 tokens) | 0.95 s | 59 ms | **34 ms** | 28x |
+| T2I 480p (449) | 1.83 s | 109 ms | **80 ms** | 23x |
+| T2V + sound 480p 17 frames (2044) | 6.75 s | 379 ms | **339 ms** | 20x |
+| T2V 480p 93 frames (9436) | 54.9 s | 3.04 s | **2.68 s** | 20x |
+| T2I 256p request, 35 steps x CFG 2, denoise | 133 s | 4.41 s | **2.72 s** | 49x |
+
+| Reasoner, C=1 | CPU reference (BF16) | trn2, 1 layer/graph | **trn2 (this)** |
+|---|---|---|---|
+| decode, per token | ~0.5 s | 15.8 ms | **11.5 ms** |
+
+The und reuse saves 25 ms per call at 256p (the und tower is ~40% of a 256p call) and ~360 ms per call at 93
+frames; the latter is more than the und tower's own cost at that prompt length (~25 ms) and is not yet explained.
+Against the hardware rather than another implementation: the 93-frame call is ~10% of an assumed dense BF16 peak
+and decode is ~2.3x the HBM floor (see the notes below), so both have headroom left.
+
 ## Accuracy
 
 Fixtures are real `Cosmos3OmniTransformer` calls captured from the diffusers pipeline on CPU (BF16, step 0, cond

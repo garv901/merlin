@@ -50,7 +50,7 @@ def _main(rank, world, args):
 
     drv = Driver(eng, world)
     heads = load_heads(Source(args.model), eng.cfg, with_lm_head=False)
-    model = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=True)
+    model = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=not args.no_und_cache)
     report, ok = {"tp": world}, True
     try:
         if args.ar_fixture:
@@ -126,6 +126,8 @@ def main():
     ap.add_argument("--gen-gold")
     ap.add_argument("--gen-reps", type=int, default=3)
     ap.add_argument("--json")
+    ap.add_argument("--no-und-cache", action="store_true",
+                    help="baseline: recompute the und tower in every transformer call, as diffusers does")
     ap.add_argument("--port", type=int, default=29591)
     a = ap.parse_args()
     sys.exit(spawn(_main, list(range(a.tp)), a.port, a))
