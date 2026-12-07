@@ -11,7 +11,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import replace
+from types import SimpleNamespace
 
 import torch
 
@@ -19,6 +19,47 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 TRUSTED = os.environ.get("MEGABENCH_TRUSTED", os.path.join(HERE, "reference"))  # dir containing megabench/
 sys.path.insert(1, TRUSTED)
+
+
+def load_case(mode_depth: int | None = None, single_depth: int | None = None,
+              steps: int | None = None) -> tuple[SimpleNamespace, dict]:
+    """Load the FLUX 3 Action case spec from ``case.json`` with optional depth/step overrides."""
+    with open(os.path.join(HERE, "case.json"), encoding="utf-8") as f:
+        raw = json.load(f)
+    p = dict(raw["params"])
+    if mode_depth is not None:
+        p["mode_depth"] = mode_depth
+    if single_depth is not None:
+        p["single_depth"] = single_depth
+    if steps is not None:
+        p["denoise_steps"] = steps
+    raw["params"] = p
+    return SimpleNamespace(**raw), raw
+
+
+def _fp32_reference(ref, case, values: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """FP32 oracle for the vendored task reference (when megabench.tasks.oracle is not installed)."""
+    try:
+        from megabench.tasks.oracle import fp32_reference
+        return fp32_reference(ref, case, values)
+    except ImportError:
+        pass
+    f32_values = {k: (v.float() if v.is_floating_point() else v) for k, v in values.items()}
+    p = case.params
+    guidance = {"video": float(p["video_guidance"]), "action": float(p["action_guidance"])}
+    scale = float(p["action_scale"])
+    fixed = {"video_cond": f32_values["video_cond"], "action_cond": f32_values["state"][None] * scale}
+
+    def predict(samples: dict[str, torch.Tensor], tick: int) -> dict[str, torch.Tensor]:
+        t = float(tick) / ref.TRAIN_TIMESTEPS
+        content = {m: x.float() for m, x in samples.items()} | fixed
+        null = ref.velocity(case, f32_values, f32_values["null_text"], content, t)
+        cond = ref.velocity(case, f32_values, f32_values["text"], content, t)
+        return {m: (null[m] + guidance[m] * (cond[m] - null[m])).float() for m in samples}
+
+    out = ref.unipc({"video": f32_values["video_noise"], "action": f32_values["action_noise"]}, predict,
+                    p["denoise_steps"], float(p["sampler_shift"]))
+    return {"actions": out["action"] / scale, "video_latent": out["video"]}
 
 
 def band(want, got, exact, case):
@@ -44,25 +85,13 @@ def main():
     ap.add_argument("--save", help="torch.save the outputs to this path")
     ap.add_argument("--against", help="compare the outputs bitwise with a --save file")
     args = ap.parse_args()
-    from megabench.cases import select_cases
     from megabench.tasks import flux3_action as ref
-    from megabench.tasks.oracle import fp32_reference
 
-    case = select_cases("all", ["wam-chunk-step-flux3-action-7b-droid-trn2-nc1"])[0]
-    p = dict(case.params)
-    if args.mode_depth is not None:
-        p["mode_depth"] = args.mode_depth
-    if args.single_depth is not None:
-        p["single_depth"] = args.single_depth
-    if args.steps is not None:
-        p["denoise_steps"] = args.steps
-    case = replace(case, params=p)
-    single = replace(case, backend="cuda")
+    case, cd = load_case(args.mode_depth, args.single_depth, args.steps)
     t0 = time.time()
-    values = ref.make_inputs(single, args.seed, "cpu")
+    values = ref.make_inputs(case, args.seed, "cpu")
     print(f"inputs {time.time() - t0:.1f}s", flush=True)
     import submission
-    cd = case.to_dict()
     cd["execution"] = {"rank": 0, "world_size": 1, "device": "neuron:0", "backend": "neuron"}
     t0 = time.time()
     run = submission.build(cd)
@@ -79,7 +108,7 @@ def main():
     if args.save:
         torch.save(got, args.save)
     if args.against:
-        other = torch.load(args.against)
+        other = torch.load(args.against, weights_only=True)
         for k in got:
             same = torch.equal(got[k], other[k])
             print(k, "bitwise equal" if same else "DIFFERS",
@@ -87,10 +116,10 @@ def main():
     if args.no_ref:
         return 0
     t0 = time.time()
-    want = ref.reference(single, values)
+    want = ref.reference(case, values)
     print(f"reference {time.time() - t0:.1f}s", flush=True)
     t0 = time.time()
-    exact = fp32_reference(ref, single, values)
+    exact = _fp32_reference(ref, case, values)
     print(f"oracle {time.time() - t0:.1f}s", flush=True)
     ok = True
     for k in want:

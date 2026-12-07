@@ -43,7 +43,7 @@ engine/engine.py, per request on one logical NeuronCore (24 GB):
 
 1. **Softmax offset cap (correctness).** The kernel subtracts a static bound
    `B = sqrt(hd) * max|q_norm| * max|k_norm|` instead of the row max. On the released weights joint layer 23 has
-   `B = 194` against real scores <= 33 (`bench/results/score_calib.json`), so every `exp(s - B)` underflows and the
+   `B = 194` against real scores <= 33, so every `exp(s - B)` underflows and the
    softmax is 0/0 = NaN. `megakernel/flux3_block.py` caps `B` at 64 (overflow would need a score > 152; the real
    maxima are 2-38; the synthetic grading weights have `B ~ 11`, so the graded kernel is unchanged).
 2. **Joint transposed stack 28 -> 20 layers (`FLUX3_JSTACK`).** The DiT-only kernel fills the 24 GB core
@@ -53,8 +53,8 @@ engine/engine.py, per request on one logical NeuronCore (24 GB):
 
 ## Results (trn2.3xlarge, real weights, real DROID traces)
 
-Raw JSON in `bench/results/`. "Modelled" rows put a published latency through the identical client harness
-(`--fake-latency-ms`, FIFO stub server): they are not measurements of a GPU.
+"Modelled" rows put a published latency through the identical client harness (`--fake-latency-ms`, FIFO stub
+server): they are not measurements of a GPU.
 
 ### Layer 1: sequential microbenchmark (1 core, 60 requests after 10 warm-up)
 

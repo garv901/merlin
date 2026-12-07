@@ -25,11 +25,12 @@ from flux_action.processing import packing  # noqa: E402
 
 FIXTURES = [(0, 100, 1), (5, 250, 2), (12, 50, 3)]  # (episode file index, frame, seed)
 
+weights_dir = __import__("os").environ.get("FLUX3_WEIGHTS", "/weights")
 t0 = time.perf_counter()
 policy = FluxActionPolicy.from_pretrained(
-    "/weights/flux-3-action-droid", device="cpu",
-    video_vae=load_video_vae("/weights/flux-3-action-base/video_vae.safetensors", "cpu"),
-    text_encoder=load_text_encoder("/weights/flux-3-action-base/text_encoder", "cpu"))
+    f"{weights_dir}/flux-3-action-droid", device="cpu",
+    video_vae=load_video_vae(f"{weights_dir}/flux-3-action-base/video_vae.safetensors", "cpu"),
+    text_encoder=load_text_encoder(f"{weights_dir}/flux-3-action-base/text_encoder", "cpu"))
 policy.config.single_frame_encode = True
 print(f"loaded in {time.perf_counter() - t0:.0f} s", flush=True)
 

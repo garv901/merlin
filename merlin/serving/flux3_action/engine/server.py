@@ -16,9 +16,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import os
 import threading
 import time
 import traceback
+from pathlib import Path
 
 import msgpack
 import numpy as np
@@ -119,23 +121,54 @@ class Server:
             await s.serve_forever()
 
 
+def resolve_weight_paths(weights_dir: str | None = None, *, dit_path: str = "", vae_path: str = "",
+                         text_dir: str = "") -> tuple[str, str, str]:
+    base = Path(weights_dir or os.environ.get("FLUX3_WEIGHTS", "/weights"))
+    return (
+        dit_path or str(base / "flux-3-action-droid" / "model.safetensors"),
+        vae_path or str(base / "flux-3-action-base" / "video_vae.safetensors"),
+        text_dir or str(base / "flux-3-action-base" / "text_encoder"),
+    )
+
+
+def preencode_prompts(engine, prompts_path: str) -> int:
+    """Pre-encode non-empty captions (one per line) into ``engine.text`` cache."""
+    if not prompts_path:
+        return 0
+    count = 0
+    for line in Path(prompts_path).read_text(encoding="utf-8").splitlines():
+        caption = line.strip()
+        if caption:
+            engine.text.get(caption)
+            count += 1
+    return count
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--text-threads", type=int, default=4)
+    ap.add_argument("--weights-dir", default="", help="root weights dir (default: $FLUX3_WEIGHTS or /weights)")
+    ap.add_argument("--dit-path", default="", help="override DiT safetensors path")
+    ap.add_argument("--vae-path", default="", help="override video VAE safetensors path")
+    ap.add_argument("--text-dir", default="", help="override Qwen3-VL text encoder dir")
     ap.add_argument("--prompts", default="", help="file of captions to pre-encode (one per line)")
     a = ap.parse_args()
     from .engine import Engine
 
-    eng = Engine(dit_path="/weights/flux-3-action-droid/model.safetensors",
-                 vae_path="/weights/flux-3-action-base/video_vae.safetensors",
-                 text_dir="/weights/flux-3-action-base/text_encoder",
+    dit_path, vae_path, text_dir = resolve_weight_paths(
+        a.weights_dir, dit_path=a.dit_path, vae_path=a.vae_path, text_dir=a.text_dir,
+    )
+    eng = Engine(dit_path=dit_path, vae_path=vae_path, text_dir=text_dir,
                  text_threads=a.text_threads,
                  log=lambda s: print(s, flush=True))
     t0 = time.perf_counter()
     eng.warmup(n=a.warmup)
+    n_prompts = preencode_prompts(eng, a.prompts)
+    if n_prompts:
+        print(f"server: pre-encoded {n_prompts} prompt(s) from {a.prompts}", flush=True)
     print(f"server: warm-up ({a.warmup} requests incl. compile) {time.perf_counter() - t0:.0f} s", flush=True)
     asyncio.run(Server(eng).serve(a.host, a.port))
 

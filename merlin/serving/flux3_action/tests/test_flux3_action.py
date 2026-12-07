@@ -33,7 +33,6 @@ def test_softmax_offset_cap_present() -> None:
 
 
 torch = pytest.importorskip("torch")
-sys.path.insert(0, str(ROOT.parents[2]))
 sys.path.insert(0, str(ROOT / "bench" / "natten_stub"))
 
 
@@ -93,3 +92,38 @@ def test_server_observation_parsing() -> None:
     image, _, _ = S.observation({**views, "observation/joint_position": np.zeros(7, np.float32),
                                  "observation/gripper_position": np.zeros(1, np.float32)})
     assert image.shape == (540, 640, 3)
+
+
+def test_server_weight_paths_and_prompt_preencode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from merlin.serving.flux3_action.engine import server as S
+
+    monkeypatch.setenv("FLUX3_WEIGHTS", str(tmp_path))
+    dit, vae, txt = S.resolve_weight_paths()
+    assert dit == str(tmp_path / "flux-3-action-droid" / "model.safetensors")
+    assert vae == str(tmp_path / "flux-3-action-base" / "video_vae.safetensors")
+    assert txt == str(tmp_path / "flux-3-action-base" / "text_encoder")
+    dit2, vae2, txt2 = S.resolve_weight_paths("/alt", dit_path="/custom.safetensors")
+    assert dit2 == "/custom.safetensors" and vae2.startswith("/alt/") and txt2.startswith("/alt/")
+
+    seen: list[str] = []
+    fake_eng = SimpleNamespace(text=SimpleNamespace(get=lambda c: (seen.append(c), False)))
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("pick up the cup\n\n  pour into bowl  \n", encoding="utf-8")
+    assert S.preencode_prompts(fake_eng, str(pfile)) == 2
+    assert seen == ["pick up the cup", "pour into bowl"]
+    assert S.preencode_prompts(fake_eng, "") == 0
+
+
+def test_selftest_load_case_standalone() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("selftest_flux3_mod", MK / "selftest_flux3.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    case, raw = mod.load_case(mode_depth=1, single_depth=2, steps=1)
+    assert case.id == "wam-chunk-step-flux3-action-7b-droid-trn2-nc1"
+    assert case.params["mode_depth"] == 1 and case.params["single_depth"] == 2 and case.params["denoise_steps"] == 1
+    assert raw["params"] == case.params and case.noise_factor == 2.0

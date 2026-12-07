@@ -8,20 +8,21 @@ Actions are compared on the 7 joints (radians) and the gripper separately.
 usage: python -I parity.py   (inside run.sh: /results/parity holds the golden files)
 """
 import json
+import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, "/merlin")
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from merlin.serving.flux3_action.engine import engine as E  # noqa: E402
+from merlin.serving.flux3_action.engine.server import resolve_weight_paths  # noqa: E402
 
-D = "/results/parity"
+D = os.path.join(os.environ.get("FLUX3_RESULTS", "/results"), "parity")
 gold = json.load(open(f"{D}/golden.json"))
-eng = E.Engine(dit_path="/weights/flux-3-action-droid/model.safetensors",
-               vae_path="/weights/flux-3-action-base/video_vae.safetensors",
-               text_dir="/weights/flux-3-action-base/text_encoder",
-               text_threads=8)
+dit_path, vae_path, text_dir = resolve_weight_paths()
+eng = E.Engine(dit_path=dit_path, vae_path=vae_path, text_dir=text_dir, text_threads=8)
 
 
 def rel(a, b):
