@@ -70,14 +70,49 @@ Raw JSON in `bench/results/`. "Modelled" rows put a published latency through th
 p90+ is the first request of each episode's caption (text encoder on the host CPU). Server start: weights
 10 s, warm-up incl. neuronx-cc and NKI compile ~410 s (with a warm compile cache: the NKI trace only).
 
-### vs FLUX 3 Action on NVIDIA (published, same base BF16 variant, cached prompt)
+### vs other FLUX 3 Action serving engines (published numbers, base BF16 unless noted, one request at a time)
 
-| | latency / request | source |
+| engine | hardware | latency / request (p50) | source |
+|---|---|---|---|
+| **this stack** (single-launch NKI megakernel, 1 replica per core) | **Trainium2, 1 logical core** | **2.03 s** (client) | measured, 60 real DROID requests after 10 warm-up |
+| vLLM Omni + Neuron plugin 0.32.0.0.3.0 (Neuron SDK 2.34) | Trainium2, 8 logical cores (2 chips), TP4 x CFG2 | 0.394 s client / 0.388 s forward | [Neuron model card][omni] |
+| same, `gd` (guidance-distilled) | Trainium2, 8 cores, TP4 x CP2 | 0.252 s / 0.246 s | [Neuron model card][omni] |
+| same, `sd` (step-distilled, 1 step) | Trainium2, 8 cores, TP4 x CP2 | 0.083 s / 0.078 s | [Neuron model card][omni] |
+| SGLang-Neuron 0.1.0 (preview) | Trainium2, TP4 x CFG2 (8 cores) | not published (accuracy gates only) | [recipe][sgln] |
+| SGLang (diffusion runtime), eager | 1x H200 | 0.41 s (`gd` 0.24, `sd` 0.09) | [SGLang cookbook][sgl] (median `infer_ms`, 50 sequential after 10 warm-up) |
+| SGLang, eager / CUDA graphs | 1x RTX 5090 | 1.14 s / 1.125 s | SGLang cookbook, sglang PR #42171 |
+| BFL `flux-action`, compiled + optimized | B200 (inferred) | 0.246 s (FP8: 0.182 s) | bfl.ai model page |
+
+[omni]: https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-omni-neuron/docs/models/flux3-action.html
+[sgln]: https://github.com/sgl-project/sglang-neuron/blob/main/docs/model-recipes/flux3-action.md
+[sgl]: https://docs.sglang.io/cookbook/diffusion/FLUX/FLUX-3-Action
+
+Hardware-normalized: vLLM Omni spends 0.394 s x 8 cores = 3.2 core-seconds per chunk, this stack 2.03 (2.53 under
+full-chip load); per chip that is ~1.27 vs ~1.4 chunks/s. The two are at parity on throughput per core, but vLLM
+Omni's latency is 5x lower because it spreads one request over 8 cores, which is what real-time control needs.
+(The vLLM Omni numbers are from a `trn2.48xlarge`, which its card says varies by 10 % or more between nodes; this
+stack ran on a `trn2.3xlarge`. Not yet compared on the same node.)
+
+#### Gaps vs the vLLM Omni Neuron implementation
+
+| | vLLM Omni Neuron | this stack |
 |---|---|---|
-| **Trainium2, 1 logical core (this stack)** | **2.03 s** | measured |
-| H200, eager PyTorch | 0.41 s | SGLang cookbook (median `infer_ms`, 50 sequential requests after 10 warm-up) |
-| RTX 5090, eager | 1.14 s | SGLang cookbook |
-| B200 (inferred), compiled + optimized | 0.246 s (FP8: 0.182 s) | bfl.ai model page |
+| parallelism per request | TP4, TP4 x CP2 (ring attention), TP4 x CFG2, TP8 x CP2 (4-16 cores) | none: 1 core per request, data-parallel replicas |
+| variants | `base`, `gd`, `sd` | `base` only |
+| text encoder | Qwen3-VL language model on Neuron (NKI), one compiled graph per 80-token bucket | Qwen3-VL on host CPU, cached per caption (337 ms on a cache miss) |
+| DiT | NKI block kernels in compiled graphs | one NKI megakernel launch for all 4 steps x 2 CFG passes |
+| VAE encoder | single frame, tiled neighborhood attention, one Neuron graph | same idea (banded masked attention, `torch.compile`), 105 ms |
+| serving | vLLM Omni engine, OpenPI WebSocket `/v1/realtime/robot/openpi` + deploy configs, `max_num_seqs: 1` | standalone OpenPI server, FIFO, one engine per core |
+| accuracy gate | 16 DROID observations vs FP32 and BF16 CPU references (`assert_close_three_way`), all 7 configs | 3 real DROID observations vs BFL's own pipeline (BF16 and FP32 DiT), stage by stage |
+| benchmark | sequential plan latency (p50/p90) only | sequential + closed-loop 15 Hz (sync/async) + fleet sweep with per-stage split |
+
+Benchmark traces: vLLM Omni's card measures "after a pass over 16 DROID observations and 10 warm-up plans, 50 timed
+plans" (client = `Omni.generate` wall time, forward = observation preparation to actions on host), but does not
+publish which DROID observations, prompts or seeds, and the repo (`aws-neuron/vllm-omni-neuron` @ `830e5b7`) has no
+benchmark script; its tutorial's client times 60 plans (10 warm-up) of one synthetic observation (three black
+360x640 views, zero state, "put the marker in the cup", seed 0) including WebSocket transport. SGLang's
+`bench_flux3_action` likewise sends synthetic 360x640 uint8 views. This stack replays 27 real Cosmos3-DROID episodes
+(pinned revision, `bench/fetch_droid.sh`) with their own captions and states, at 15 Hz.
 
 ### Layer 2: one robot in closed loop at 15 Hz (fraction of ticks the robot moves)
 
@@ -155,6 +190,7 @@ CPU tests: `pytest -q merlin/serving/flux3_action/tests`.
 ## Next
 
 1. DiT latency decides whether async control is possible at all (< 1.07 s): TP across the 4 logical cores
-   (MegaBench has a `-trn2-tp4` variant) or the guidance-distilled variant (one DiT pass per step).
+   (MegaBench has a `-trn2-tp4` variant; vLLM Omni reaches 0.394 s with TP4 x CFG2 on 8) and the `gd` / `sd`
+   variants. Then compare against vLLM Omni on the same node and the same real-trace benchmark.
 2. Profile the 4-replica slowdown (+32 % DiT).
 3. VAE: neighborhood attention costs ~10x the block's matmuls (a fused NKI kernel would make it ~10-20 ms).
