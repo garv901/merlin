@@ -32,7 +32,6 @@ are transposed once per step (``transpose_weight`` below) and reused 8 times.
 from __future__ import annotations
 
 import math
-import os
 
 import nki
 import nki.collectives as ncc
@@ -71,9 +70,6 @@ ATTN_OT = False
 # Phase-4 streaming.
 P4_WG = 8    # contraction tiles per weight slab DMA
 P4_NBUF = 3  # weight slabs in flight
-# tensor parallelism: dtype of the phase-4 all-reduce partials ("bf16": the oracle band holds
-# on the full case, -63 ms per call vs "f32")
-TP_AR_DTYPE = os.environ.get("FLUX3_TP_AR_DTYPE", "bf16")
 
 # Phases 1+2 (LN+modulate fused into the projections): token blocks and xm buffers.
 P2_NB = 4         # token blocks per pass (128-aligned)
@@ -218,7 +214,7 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
               [r*MLP/tp, (r+1)*MLP/tp)): wqT, wkT, wvT [D, D/tp], winT [D, 2*MLP/tp] (gate | up),
               woT [D/tp, D], woutT [MLP/tp, D] (half: the output columns halved as above). The
               scratch rows / columns hold the rank's heads and features only. Phase 4 contracts
-              over the rank's K slice and all-reduces the FP32 partials (per program: its output
+              over the rank's K slice and all-reduces the BF16 partials (per program: its output
               columns) before the gated residual, so x stays replicated on every rank.
     """
     nprog, pid = nl.num_programs(), nl.program_id(0)
@@ -586,13 +582,12 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
 def _phase4_tp(x, x_out, mods, woT, woutT, attnT, hT, layer, stack, bounds, L, LS, KA, WG, NG,
                act_g, wring, my_o, WOW, osub, rg):
     """Phase 4 under tensor parallelism: per 512-token chunk, this program's output chunks of
-    the rank's partial attn @ wo.T + h @ mlp_out.T (PSUM -> one SBUF tile, TP_AR_DTYPE), one SBUF
+    the rank's partial attn @ wo.T + h @ mlp_out.T (PSUM -> one BF16 SBUF tile), one SBUF
     all-reduce of that tile over the ranks (program p of every rank reduces together: each
     program owns the same output columns on every rank), then x + gate * out as in tp = 1.
     Software-pipelined: chunk i's gated residual is issued after chunk i+1's matmuls, so its
     all-reduce runs while the PE works on the next chunk."""
     f32, bf16 = nl.float32, nl.bfloat16
-    adt = bf16 if TP_AR_DTYPE == "bf16" else f32
     NO = len(my_o)
     widx = 0
 
@@ -633,7 +628,7 @@ def _phase4_tp(x, x_out, mods, woT, woutT, attnT, hT, layer, stack, bounds, L, L
                 nisa.tensor_copy(dst=part[0:sn, c0:c0 + 512], src=accs[si][0:sn, :], engine=eng)
 
     def reduce(part):
-        red = nl.ndarray(part.shape, dtype=adt, buffer=nl.sbuf)
+        red = nl.ndarray(part.shape, dtype=bf16, buffer=nl.sbuf)
         ncc.all_reduce(srcs=[part], dsts=[red], replica_group=rg, op=nl.add)
         return red
 
@@ -660,7 +655,7 @@ def _phase4_tp(x, x_out, mods, woT, woutT, attnT, hT, layer, stack, bounds, L, L
 
     pending = None  # (t0, n, reduced tile) of the previous chunk
     for (t0, n) in _tiles(L, 512):
-        part = nl.ndarray((P128, NO * len(_tiles(n)) * 512), dtype=adt, buffer=nl.sbuf)
+        part = nl.ndarray((P128, NO * len(_tiles(n)) * 512), dtype=bf16, buffer=nl.sbuf)
         compute(t0, n, part)
         red = reduce(part)
         if pending is not None:

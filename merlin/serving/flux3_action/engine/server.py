@@ -166,13 +166,16 @@ def main():
     eng = Engine(dit_path=dit_path, vae_path=vae_path, text_dir=text_dir,
                  text_threads=a.text_threads, tp=a.tp,
                  log=lambda s: print(s, flush=True))
-    t0 = time.perf_counter()
-    eng.warmup(n=a.warmup)
-    n_prompts = preencode_prompts(eng, a.prompts)
-    if n_prompts:
-        print(f"server: pre-encoded {n_prompts} prompt(s) from {a.prompts}", flush=True)
-    print(f"server: warm-up ({a.warmup} requests incl. compile) {time.perf_counter() - t0:.0f} s", flush=True)
-    asyncio.run(Server(eng).serve(a.host, a.port))
+    try:
+        t0 = time.perf_counter()
+        eng.warmup(n=a.warmup)
+        n_prompts = preencode_prompts(eng, a.prompts)
+        if n_prompts:
+            print(f"server: pre-encoded {n_prompts} prompt(s) from {a.prompts}", flush=True)
+        print(f"server: warm-up ({a.warmup} requests incl. compile) {time.perf_counter() - t0:.0f} s", flush=True)
+        asyncio.run(Server(eng).serve(a.host, a.port))
+    finally:
+        eng.close()
 
 
 if __name__ == "__main__":
