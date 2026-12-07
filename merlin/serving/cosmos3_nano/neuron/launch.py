@@ -30,7 +30,7 @@ def _worker(main, rank, cores, port, args):
     import torch
     import torch.distributed as dist
 
-    torch.set_num_threads(int(os.environ.get("COSMOS3_RANK_THREADS", "8" if rank == 0 else "3")))
+    torch.set_num_threads(8 if rank == 0 else 3)  # rank 0 runs the host pipeline; followers only drive the device
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
     if world > 1:
         from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
@@ -68,7 +68,7 @@ def logger(rank: int):
     t0 = time.time()
 
     def log(*a):
-        if rank == 0 or os.environ.get("COSMOS3_LOG_ALL") == "1":
+        if rank == 0:
             print(f"[{time.time() - t0:7.1f}s r{rank}]", *a, flush=True, file=sys.stdout)
 
     return log

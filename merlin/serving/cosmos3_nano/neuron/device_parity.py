@@ -49,10 +49,10 @@ def _main(rank, world, args):
     from ..model.weights import Source, load_heads
 
     drv = Driver(eng, world)
-    heads = load_heads(Source(args.model), eng.cfg, with_lm_head=False)
-    model = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=not args.no_und_cache)
     report, ok = {"tp": world}, True
-    try:
+    try:  # any rank-0 failure must still release ranks 1.. from follow()
+        heads = load_heads(Source(args.model), eng.cfg, with_lm_head=False)
+        model = Cosmos3Omni(eng.cfg, heads, DeviceBackbone(drv), cache_und=not args.no_und_cache)
         if args.ar_fixture:
             fx = torch.load(args.ar_fixture, weights_only=False)
             report["ar"] = []

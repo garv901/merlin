@@ -33,7 +33,8 @@ engine/pipeline.py   TransformerShim: puts Cosmos3Omni behind the pipeline's tra
 bench/capture.py     capture real diffusers transformer calls (CPU) as parity fixtures
 bench/ar_fixture.py  Reasoner fixture: chat-templated prompts, greedy tokens + logits from the CPU reference
 bench/parity.py      CPU reference vs captured diffusers calls
-bench/results/       raw JSON of the device runs quoted here
+bench/results/       Scorecard JSON (docs/LEADERBOARD.md) of the headline device runs
+docs/                ARCHITECTURE.md, KNOWN_DEAD_ENDS.md, decoded sample images
 tests/               Tier-1 CPU tests (tiny synthetic configs; diffusers parity runs when diffusers is installed)
 ```
 
@@ -44,7 +45,7 @@ tests/               Tier-1 CPU tests (tiny synthetic configs; diffusers parity 
 `[und keys ; gen keys]` with no mask. Und tokens never read gen tokens, so for a diffusion request the und
 tower's per-layer K/V are a function of the prompt alone. diffusers recomputes the und tower in all 70
 transformer calls of a 35-step CFG run; here the K/V of each prompt (cond and uncond) are computed once and kept
-on the device (`TPEngine.und_kv`, LRU of `COSMOS3_KV_SLOTS=4` prompts), and each step runs only the gen tower.
+on the device (`TPEngine.und_kv`, LRU of `KV_SLOTS=4` prompts), and each step runs only the gen tower.
 On CPU the same reuse makes the reference 2.9x faster than diffusers (45 s vs 133 s for T2I 256p).
 
 **TP=4 layout.** Per rank: 8 of 32 Q heads and 2 of 8 KV heads (column-parallel q/k/v), 3072 of 12288 FFN
@@ -53,7 +54,7 @@ plus a 1/4 vocab slice of `lm_head`. Two FP32 all-reduces per layer per pathway 
 one all-gather for the logits. Norms, mRoPE and the token state are replicated.
 
 **Graphs.** `torch.compile` with the lite native backend, one graph per (kind, static shape), called for every
-layer with that layer's weights: `und` (prefill, causal), `gen` (queries chunked by `COSMOS3_Q_CHUNK=1024`,
+layer with that layer's weights: `und` (prefill, causal), `gen` (queries chunked by `Q_CHUNK=1024`,
 key mask for bucket padding), `dec` (12 decode layers per graph, KV caches written in place), `head`. Und
 lengths bucket to 128..2048; gen lengths to 128..2048, then to a multiple of 256 up to 16384 (`GEN_ALIGN`): 480p
 x 93 frames = 9360 tokens runs at 9472 (2.66 s/call) instead of a 10240 bucket (3.03 s/call). Launches are
@@ -73,7 +74,7 @@ and the model card publishes no latencies), so the baselines are measured on thi
 - **CPU diffusers**: the stock `Cosmos3OmniTransformer` / pipeline, BF16, on the trn2.3xlarge's 12 host cores (AMX).
 - **trn2, no und reuse**: this engine with `--no-und-cache`, i.e. diffusers' algorithm (und tower recomputed in
   every transformer call) on the same TP=4 graphs. Isolates the und K/V reuse from the device port itself.
-- **trn2, 1 layer/graph** (Reasoner): decode with one compiled graph per layer (`COSMOS3_DEC_GROUP=1`).
+- **trn2, 1 layer/graph** (Reasoner): decode with one compiled graph per layer (`TPEngine(dec_group=1)`).
 
 | per transformer call (und cached where applicable) | CPU diffusers | trn2, no und reuse | **trn2 (this)** | vs CPU |
 |---|---|---|---|---|
@@ -190,7 +191,7 @@ host, and the latent fixtures never reach the video screen. A served deployment 
 - [ ] Long 720p video: the pipeline default (720p x 189 frames) is ~44k gen tokens per call, above the 16k
       bucket ceiling; needs an NKI flash-attention gen kernel (attention dominates there).
 - [ ] M3: FP8 weights, NKI kernels (gen attention, decode attention), CFG=2 x TP=2 vs TP=4.
-- [ ] M4: OpenAI / multimodal serving endpoint, `sim/` cost model, leaderboard scorecard.
+- [ ] M4: OpenAI / multimodal serving endpoint, `sim/` cost model (leaderboard scorecard: done).
 
 ## Performance notes and next levers
 

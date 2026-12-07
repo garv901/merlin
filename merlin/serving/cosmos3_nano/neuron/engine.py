@@ -19,7 +19,6 @@ denoising step's gen pass reads them, so the und tower runs once per prompt inst
 
 from __future__ import annotations
 
-import os
 from collections import OrderedDict, deque
 
 import torch
@@ -31,20 +30,20 @@ from ..model.config import Cosmos3Config
 from ..model.weights import GEN, UND, Source, load_path
 
 BF16 = torch.bfloat16
-UND_BUCKETS = tuple(int(b) for b in os.environ.get("COSMOS3_UND_BUCKETS", "128,256,512,1024,2048").split(","))
-GEN_BUCKETS = tuple(int(b) for b in os.environ.get("COSMOS3_GEN_BUCKETS", "128,256,512,1024,2048").split(","))
-# Above the last listed bucket, gen lengths round up to a multiple of GEN_ALIGN (one compile per distinct size,
-# cached on disk): 480p x 93 frames = 9360 tokens runs at 9472 (2.66 s/call) instead of 10240 (3.03 s/call).
-GEN_ALIGN = int(os.environ.get("COSMOS3_GEN_ALIGN", "256"))
-GEN_MAX = int(os.environ.get("COSMOS3_GEN_MAX", "16384"))
-Q_CHUNK = int(os.environ.get("COSMOS3_Q_CHUNK", "1024"))
-CTX_BUCKETS = tuple(int(b) for b in os.environ.get("COSMOS3_CTX_BUCKETS", "512,1024,2048,4096").split(","))
-KV_SLOTS = int(os.environ.get("COSMOS3_KV_SLOTS", "4"))  # und K/V sets kept for diffusion (cond + uncond x 2)
-# NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest),
-# which bounds the queue without draining it (method from glm5_flash's engine).
+UND_BUCKETS = (128, 256, 512, 1024, 2048)
+GEN_BUCKETS = (128, 256, 512, 1024, 2048)
+# Above the last bucket, gen lengths round up to a multiple of GEN_ALIGN (one compile per distinct size, cached on
+# disk): 480p x 93 frames = 9360 tokens runs at 9472 (2.66 s/call) instead of a 10240 bucket (3.03 s/call).
+GEN_ALIGN = 256
+GEN_MAX = 16384
+Q_CHUNK = 1024  # gen attention query chunk (1024 / 2048 / 4096 measured equal at 93 frames)
+CTX_BUCKETS = (512, 1024, 2048, 4096)  # Reasoner KV cache lengths
+KV_SLOTS = 4  # und K/V sets kept for diffusion (cond + uncond of 2 prompts)
 # decode layers per compiled graph (C=1 decode p50: 1 -> 15.8 ms/token, 6 -> 12.5, 12 -> 11.5, 36 -> 11.7)
-DEC_GROUP = int(os.environ.get("COSMOS3_DEC_GROUP", "12"))
-LAG = int(os.environ.get("COSMOS3_LAG", "4"))  # 12 overflowed the queue in ar_prefill (in-place cache writes)
+DEC_GROUP = 12
+# NRT queues at most ~63 executions per core: wait on the output of the launch LAG back (never the newest), which
+# bounds the queue without draining it (method from glm5_flash's engine). 12 overflowed in ar_prefill.
+LAG = 4
 
 
 def wait(t) -> None:
@@ -66,10 +65,6 @@ def _ar(t):
     import torch.distributed._functional_collectives as fc
 
     return fc.all_reduce(t.to(torch.float32), "sum", dist.group.WORLD).to(t.dtype)
-
-
-def _ar_tp1(t):
-    return t
 
 
 # ----------------------------------------------------------------------------------------- graph bodies
@@ -130,14 +125,11 @@ def head_body(h, row, norm_w, lm_w, *, eps: float, tp: int):
     return g.t()
 
 
-def gen_head_body(h, norm_w, w_out, b_out, *, eps: float):
-    return C.rmsnorm(h, norm_w, eps) @ w_out + b_out
-
-
 class TPEngine:
     """One rank's sharded weights, caches and compiled graphs. All ranks call the same methods in order."""
 
-    def __init__(self, model: str, rank: int, tp: int, dev=None, layers: int | None = None, log=print):
+    def __init__(self, model: str, rank: int, tp: int, dev=None, layers: int | None = None, log=print,
+                 dec_group: int = DEC_GROUP):
         from functools import partial
 
         import libtorch_neuronx_lite  # noqa: F401  registers the PrivateUse1 "neuron" device
@@ -145,6 +137,7 @@ class TPEngine:
         self.cfg = cfg = Cosmos3Config.from_json(model)
         assert cfg.tp_ok(tp), tp
         self.rank, self.tp, self.log = rank, tp, log
+        self.dec_group = dec_group
         self.dev = dev or torch.device("neuron:0")
         self.L = cfg.num_hidden_layers if layers is None else layers
         src = Source(model)
@@ -156,9 +149,6 @@ class TPEngine:
         vs = cfg.vocab_size // tp
         self.lm = src.get_slice("lm_head.weight", 0, rank * vs, (rank + 1) * vs).t().to(BF16).contiguous().to(self.dev)
         self.norm_und = src.get("norm.weight").to(BF16).to(self.dev)
-        self.norm_gen = src.get("norm_moe_gen.weight").to(BF16).to(self.dev)
-        self.proj_out_w = src.get("proj_out.weight").t().to(BF16).contiguous().to(self.dev)
-        self.proj_out_b = src.get("proj_out.bias").to(BF16).to(self.dev)
         log(f"rank {rank}: loaded {self.L} layers (tp={tp}) in {time.time() - t:.0f}s")
 
         from libtorch_neuronx_lite.compile.native_backend import register
@@ -174,7 +164,6 @@ class TPEngine:
         self.dec_grp_g = comp(partial(dec_group_body, **kw))
         self.kvw_g = comp(kv_write_body)
         self.head_g = comp(partial(head_body, eps=cfg.rms_norm_eps, tp=tp))
-        self.gen_head_g = comp(partial(gen_head_body, eps=cfg.rms_norm_eps))
         self.und_kv: OrderedDict[str, tuple] = OrderedDict()  # handle -> (per-layer [(k, v)], U, Ub)
         self.ar = None  # AR decode state
         self.row0 = torch.zeros(1, dtype=torch.int64).to(self.dev)
@@ -255,9 +244,10 @@ class TPEngine:
         xd = x.to(BF16).to(self.dev)
         cd, sd = cos.to(self.dev), sin.to(self.dev)
         pd = torch.tensor([pos], dtype=torch.int64).to(self.dev)
-        if DEC_GROUP > 1 and self.L % DEC_GROUP == 0:
-            for g in range(0, self.L, DEC_GROUP):
-                flat = [t for i in range(g, g + DEC_GROUP) for t in (*self.ar["kv"][i], *self.und_w[i])]
+        G = self.dec_group
+        if G > 1 and self.L % G == 0:
+            for g in range(0, self.L, G):
+                flat = [t for i in range(g, g + G) for t in (*self.ar["kv"][i], *self.und_w[i])]
                 xd = self._throttle(self.dec_grp_g(xd, cd, sd, pd, *flat))
         else:
             for w, (kc, vc) in zip(self.und_w, self.ar["kv"]):
